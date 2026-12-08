@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || 'eb571926d72a578c022c41e302e3805cbb2783d7' }}
+          ref: ${{ inputs.source_ref || '93f7f1297521e98c046b7f6dc75ca7df2e489ee8' }}
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
@@ -46,6 +46,49 @@ jobs:
           else
             vendor/bin/phpunit test/ConnectionTest.php test/ConfigurationTest.php test/Protocol
           fi
+      - name: Delayed helper disconnection
+        run: |
+          cat > "$RUNNER_TEMP/helper-disconnect-probe.php" <<'PHP'
+          <?php
+          require getcwd() . '/vendor/autoload.php';
+          final class DisconnectProbe extends PHPUnit\Framework\TestCase
+          {
+              public function runScenario(float $delay): void
+              {
+                  $state = (object) ['connected' => true, 'cancelled' => false];
+                  $client = $this->createMock(Bunny\ClientInterface::class);
+                  $channel = $this->createMock(Bunny\ChannelInterface::class);
+                  $client->method('channel')->willReturn($channel);
+                  $client->method('isConnected')->willReturnCallback(static function () use ($state): bool { return $state->connected; });
+                  $client->method('canDisconnect')->willReturnCallback(static function () use ($state): bool { return $state->connected; });
+                  $client->method('disconnect')->willReturnCallback(static function () use ($state): void { $state->connected = false; });
+                  $consume = new Bunny\Protocol\MethodBasicConsumeOkFrame();
+                  $consume->consumerTag = 'synthetic-consumer';
+                  $channel->method('consume')->willReturn($consume);
+                  $channel->method('cancel')->willReturnCallback(static function () use ($delay, $state): bool {
+                      React\Async\await(React\Promise\Timer\sleep($delay));
+                      $state->cancelled = true;
+                      return true;
+                  });
+                  $subscription = new Bunny\Helper\IterableSubscription($client, 'synthetic-queue', noAck: true);
+                  $valid = React\Async\async(static function () use ($subscription): bool { return $subscription->valid(); })();
+                  self::assertTrue($client->isConnected());
+                  $subscription->break();
+                  self::assertFalse(React\Async\await($valid));
+                  $case = new Bunny\Test\Helper\AsyncTest('testBreakResolvesWaitingSubscription');
+                  $wait = new ReflectionMethod($case, 'waitForDisconnect');
+                  $wait->invoke($case, $client);
+                  self::assertTrue($state->cancelled);
+                  self::assertFalse($client->isConnected());
+              }
+          }
+          $probe = new DisconnectProbe('runScenario');
+          foreach ([0.0, 0.2] as $delay) {
+              React\Async\await(React\Async\async(static function () use ($probe, $delay): void { $probe->runScenario($delay); })());
+              echo 'Helper disconnected after cancel delay ' . $delay . PHP_EOL;
+          }
+          PHP
+          timeout 10s php "$RUNNER_TEMP/helper-disconnect-probe.php"
   integration:
     if: ${{ !inputs.quality_only }}
     name: PHP ${{ matrix.php }} RabbitMQ ${{ matrix.rabbitmq }} TLS ${{ matrix.ssl_test }}
@@ -58,6 +101,10 @@ jobs:
             rabbitmq: '3.9'
             composer: lowest
             ssl_test: client
+          - php: '8.1'
+            rabbitmq: '3.9'
+            composer: locked
+            ssl_test: 'yes'
           - php: '8.4'
             rabbitmq: '4.3'
             composer: highest
@@ -69,7 +116,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || 'eb571926d72a578c022c41e302e3805cbb2783d7' }}
+          ref: ${{ inputs.source_ref || '93f7f1297521e98c046b7f6dc75ca7df2e489ee8' }}
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
