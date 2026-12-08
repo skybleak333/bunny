@@ -3,6 +3,15 @@ on:
   push:
     branches: [ci/channel-close-validation]
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Source commit to validate
+        required: false
+        type: string
+      quality_only:
+        description: Run quality checks without broker jobs
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -15,6 +24,8 @@ jobs:
         php: ['8.1', '8.6']
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
@@ -29,8 +40,14 @@ jobs:
       - name: PHPStan
         run: vendor/bin/phpstan analyse
       - name: Broker-free tests
-        run: vendor/bin/phpunit test/ChannelCloseTest.php test/ConnectionTest.php test/ConfigurationTest.php test/Protocol
+        run: |
+          if [ -f test/ChannelCloseTest.php ]; then
+            vendor/bin/phpunit test/ChannelCloseTest.php test/ConnectionTest.php test/ConfigurationTest.php test/Protocol
+          else
+            vendor/bin/phpunit test/ConnectionTest.php test/ConfigurationTest.php test/Protocol
+          fi
   integration:
+    if: ${{ !inputs.quality_only }}
     name: PHP ${{ matrix.php }} RabbitMQ ${{ matrix.rabbitmq }} TLS ${{ matrix.ssl_test }}
     runs-on: ubuntu-latest
     strategy:
@@ -51,6 +68,8 @@ jobs:
             ssl_test: 'yes'
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
