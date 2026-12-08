@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || '93f7f1297521e98c046b7f6dc75ca7df2e489ee8' }}
+          ref: ${{ inputs.source_ref || 'f893a880a8c5bf2d3fe407010de0bd587a7b98ed' }}
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
@@ -81,14 +81,38 @@ jobs:
                   self::assertTrue($state->cancelled);
                   self::assertFalse($client->isConnected());
               }
+              public function verifyDeadlineStopsPolling(): void
+              {
+                  $state = (object) ['polls' => 0];
+                  $client = $this->createMock(Bunny\ClientInterface::class);
+                  $client->method('isConnected')->willReturnCallback(static function () use ($state): bool {
+                      ++$state->polls;
+                      return true;
+                  });
+                  $case = new Bunny\Test\Helper\AsyncTest('testBreakResolvesWaitingSubscription');
+                  $wait = new ReflectionMethod($case, 'waitForDisconnect');
+                  $run = new ReflectionMethod($case, 'runInFiber');
+                  try {
+                      $run->invoke($case, static function () use ($wait, $case, $client): void { $wait->invoke($case, $client); });
+                      self::fail('Expected existing 60-second test deadline');
+                  } catch (RuntimeException $e) {
+                      self::assertSame('Test timed out after 60 seconds', $e->getMessage());
+                  }
+                  $pollsAtDeadline = $state->polls;
+                  self::assertGreaterThan(0, $pollsAtDeadline);
+                  React\Async\await(React\Promise\Timer\sleep(0.05));
+                  self::assertSame($pollsAtDeadline, $state->polls);
+                  echo 'Helper test deadline cancelled pending polling' . PHP_EOL;
+              }
           }
           $probe = new DisconnectProbe('runScenario');
           foreach ([0.0, 0.2] as $delay) {
               React\Async\await(React\Async\async(static function () use ($probe, $delay): void { $probe->runScenario($delay); })());
               echo 'Helper disconnected after cancel delay ' . $delay . PHP_EOL;
           }
+          React\Async\await(React\Async\async(static function () use ($probe): void { $probe->verifyDeadlineStopsPolling(); })());
           PHP
-          timeout 10s php "$RUNNER_TEMP/helper-disconnect-probe.php"
+          timeout 75s php "$RUNNER_TEMP/helper-disconnect-probe.php"
   integration:
     if: ${{ !inputs.quality_only }}
     name: PHP ${{ matrix.php }} RabbitMQ ${{ matrix.rabbitmq }} TLS ${{ matrix.ssl_test }}
@@ -116,7 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || '93f7f1297521e98c046b7f6dc75ca7df2e489ee8' }}
+          ref: ${{ inputs.source_ref || 'f893a880a8c5bf2d3fe407010de0bd587a7b98ed' }}
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
