@@ -1,0 +1,109 @@
+name: Channel Close Validation
+on:
+  push:
+    branches: [ci/channel-close-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quality:
+    name: Quality PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.1', '8.6']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pcntl
+          tools: composer
+          coverage: none
+      - uses: ramsey/composer-install@v2
+        with:
+          dependency-versions: highest
+      - name: PHPCS
+        run: vendor/bin/phpcs
+      - name: PHPStan
+        run: vendor/bin/phpstan analyse
+      - name: Broker-free tests
+        run: vendor/bin/phpunit test/ChannelCloseTest.php test/ConnectionTest.php test/ConfigurationTest.php test/Protocol
+  integration:
+    name: PHP ${{ matrix.php }} RabbitMQ ${{ matrix.rabbitmq }} TLS ${{ matrix.ssl_test }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - php: '8.1'
+            rabbitmq: '3.9'
+            composer: lowest
+            ssl_test: client
+          - php: '8.4'
+            rabbitmq: '4.3'
+            composer: highest
+            ssl_test: 'no'
+          - php: '8.6'
+            rabbitmq: '4.3'
+            composer: highest
+            ssl_test: 'yes'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pcntl
+          tools: composer
+          coverage: none
+      - uses: ramsey/composer-install@v2
+        with:
+          dependency-versions: ${{ matrix.composer }}
+      - name: TLS certificates
+        if: matrix.ssl_test != 'no'
+        run: |
+          make -C test/tls all
+          sudo chown 999:999 test/tls/{ca.pem,server.pem,server.key}
+      - name: RabbitMQ without TLS
+        if: matrix.ssl_test == 'no'
+        uses: namoshek/rabbitmq-github-action@v1
+        with:
+          version: '${{ matrix.rabbitmq }}-management'
+          ports: '127.0.0.1:5672:5672 127.0.0.1:15672:15672'
+          container-name: rabbitmq
+      - name: RabbitMQ with TLS
+        if: matrix.ssl_test == 'yes'
+        uses: namoshek/rabbitmq-github-action@v1
+        with:
+          version: '${{ matrix.rabbitmq }}-management'
+          ports: '127.0.0.1:5673:5673 127.0.0.1:5672:5672 127.0.0.1:15672:15672'
+          container-name: rabbitmq
+          certificates: ${{ github.workspace }}/test/tls
+          config: ${{ github.workspace }}/test/tls/rabbitmq.tls.verify_none.conf
+      - name: RabbitMQ with client certificate
+        if: matrix.ssl_test == 'client'
+        uses: namoshek/rabbitmq-github-action@v1
+        with:
+          version: '${{ matrix.rabbitmq }}-management'
+          ports: '127.0.0.1:5673:5673 127.0.0.1:5672:5672 127.0.0.1:15672:15672'
+          container-name: rabbitmq
+          certificates: ${{ github.workspace }}/test/tls
+          config: ${{ github.workspace }}/test/tls/rabbitmq.tls.verify_peer.conf
+      - uses: ifaxity/wait-on-action@v1
+        with:
+          resource: http://localhost:15672/
+          timeout: 13000
+          interval: 100
+      - name: Full test suite
+        run: vendor/bin/phpunit
+        env:
+          SSL_TEST: ${{ matrix.ssl_test }}
+          SSL_CA: tls/ca.pem
+          SSL_PEER_NAME: server.rmq
+          SSL_CLIENT_CERT: tls/client.pem
+          SSL_CLIENT_KEY: tls/client.key
+          TEST_RABBITMQ_CONNECTION_URI: amqp://guest:guest@localhost:5672/
+      - name: Broker log on failure
+        if: failure()
+        run: docker logs rabbitmq
